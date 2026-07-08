@@ -39,6 +39,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 
 using namespace ns3;
 using namespace ns3::ntnslice;
@@ -51,16 +52,24 @@ main(int argc, char* argv[])
     double duration = 15.0;
     uint32_t numUes = 9;
     double altitudeKm = 550.0;
-    double satEirpDbm = 55.0;
+    double satEirpDbm = -1.0; // sentinel: backend-appropriate default chosen below
+    std::string radio = "nr"; // radio backend: nr (FR1) or mmwave
     std::string outputDir = "ntn-e2e-full-stack-output";
 
     CommandLine cmd(__FILE__);
     cmd.AddValue("duration", "Simulation duration (s)", duration);
     cmd.AddValue("numUes", "Number of UEs on the shared cell", numUes);
     cmd.AddValue("altitude", "Satellite altitude (km)", altitudeKm);
-    cmd.AddValue("satEirpDbm", "Satellite EIRP (dBm)", satEirpDbm);
+    cmd.AddValue("satEirpDbm", "Satellite EIRP (dBm); -1 = backend default", satEirpDbm);
+    cmd.AddValue("radio", "Radio backend: nr (FR1) or mmwave", radio);
     cmd.AddValue("outputDir", "Output directory", outputDir);
     cmd.Parse(argc, argv);
+
+    // nr's Friis LEO link needs ~70 dBm for a healthy SINR; mmwave keeps 55.
+    if (satEirpDbm < 0.0)
+    {
+        satEirpDbm = (radio == "mmwave") ? 55.0 : 70.0;
+    }
 
     std::cout << "\n=== ntn-e2e-full-stack (COMPOSITION on one shared data plane) ===\n"
               << "  ONE real mmwave cell -> measured SINR feeds RIC + slice + observability\n"
@@ -93,6 +102,12 @@ main(int argc, char* argv[])
 
     // ---- THE shared data plane: one real mmwave NR NTN cell ----
     NtnRealStackHelper rs;
+    rs.SetRadioBackend(radio == "mmwave" ? NtnRealStackHelper::RadioBackend::Mmwave
+                                         : NtnRealStackHelper::RadioBackend::Nr);
+    if (radio != "mmwave")
+    {
+        rs.SetNumerology(1); // FR1 30 kHz SCS
+    }
     rs.SetSimTime(Seconds(duration));
     rs.SetOutputDir(outputDir);
     rs.SetRunTag("ntn-e2e-full-stack");
@@ -126,6 +141,8 @@ main(int argc, char* argv[])
 
     // One periodic loop drives ALL consumers from the SAME measured SINR; the
     // O-RAN enrichment (elevation/Doppler) is computed from the REAL ephemeris.
+    std::map<uint32_t, uint64_t> lastRxBytes; // ue -> last measured DL bytes
+    const double kpmIntervalS = 0.1; // matches RegisterPeriodicCallback below
     auto tick = [&](Time now) {
         double t = now.GetSeconds();
         const Vector sp = servSat->GetPosition();
@@ -137,12 +154,28 @@ main(int argc, char* argv[])
             {
                 continue;
             }
-            // (a) RIC: measured KPM + real-ephemeris enrichment.
+            // (a) RIC: measured KPM + real-ephemeris enrichment. The measured
+            // bytes/TBLER are threaded in so the RIC's xApps act on measured
+            // goodput, not a synthetic SINR formula (Global invariant 2 + 4).
             const Vector up = ueModels[u]->GetPosition();
             const Vector uv = ueModels[u]->GetVelocity();
             const double elev = ntngeo::ElevationDeg(up, sp);
             const double doppler = ntngeo::DopplerHz(up, uv, sp, sv, 2.0e9);
-            helper->InjectKpmReport(1, u, sinr, sinr - 95.0, 60.0, elev, doppler);
+            const uint64_t rxBytes = rs.GetUeRxBytes(u);
+            double measTbler = rs.GetUeRecentTbler(u);
+            if (std::isnan(measTbler))
+            {
+                measTbler = -1.0;
+            }
+            double measThp = -1.0;
+            if (auto bit = lastRxBytes.find(u);
+                bit != lastRxBytes.end() && rxBytes >= bit->second)
+            {
+                measThp = (rxBytes - bit->second) * 8.0 / (kpmIntervalS * 1e6);
+            }
+            lastRxBytes[u] = rxBytes;
+            helper->InjectKpmReport(1, u, sinr, sinr - 95.0, 60.0, elev, doppler,
+                                    measThp, rxBytes, measTbler);
             // (c) observability: log the measured value.
             kpiLog << std::fixed << std::setprecision(2) << t << "," << u << "," << sinr
                    << ",phy-trace\n";

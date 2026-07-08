@@ -21,7 +21,6 @@
  */
 #include "ns3/command-line.h"
 #include "ns3/core-module.h"
-#include "ns3/mmwave-enb-net-device.h"
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
 #include "ns3/ntn-drx.h"
@@ -51,6 +50,8 @@ Ptr<NtnSib19Broadcaster> g_sib19;
 Ptr<NtnDrxStateMachine> g_drx;
 bool g_drxEnabled = true;
 double g_simTime = 20.0;
+uint64_t g_lastRxBytes = 0;
+double g_drxPollMs = 320.0; // activity-poll cadence (one DRX long cycle)
 
 const char*
 StateName(DrxState s)
@@ -66,6 +67,27 @@ StateName(DrxState s)
     return "?";
 }
 
+// Fast activity poll (one DRX long cycle): drive the DRX state machine from the
+// REAL DL plane. GetUeRxBytes(0) is the authoritative NtnOranSink byte counter;
+// whenever it grows, genuine traffic arrived, so kick NotifyDataActivity() to
+// restart the inactivity timer / force Active. This is what makes
+// IsAwake()/transitions react to real packets instead of free-running.
+void
+DrxPoll()
+{
+    if (Simulator::Now().GetSeconds() >= g_simTime)
+    {
+        return;
+    }
+    const uint64_t rx = g_rs->GetUeRxBytes(0);
+    if (g_drxEnabled && rx > g_lastRxBytes)
+    {
+        g_drx->NotifyDataActivity();
+    }
+    g_lastRxBytes = rx;
+    Simulator::Schedule(MilliSeconds(g_drxPollMs), &DrxPoll);
+}
+
 void
 GeoTick()
 {
@@ -75,6 +97,7 @@ GeoTick()
         return;
     }
     g_sib19->RefreshNow();
+
     const Time ta = g_ta->ComputeTotalTa();
     const double slantKm = g_ta->GetSlantRangeMetres() / 1000.0;
     const double sinr = g_rs->GetUeRecentSinrDb(0);
@@ -93,7 +116,8 @@ main(int argc, char* argv[])
     uint32_t numUes = 4;
     double leoAltKm = 1200.0;
     double freqGHz = 2.0;
-    double satEirpDbm = 55.0;
+    double satEirpDbm = -1.0; // sentinel: backend-appropriate default chosen below
+    std::string radio = "nr"; // radio spine: "nr" (5G-LENA FR1) | "mmwave" (FR2)
     bool drxEnabled = true;
     double drxLongCycleMs = 320.0;
     double drxOnDurationMs = 40.0;
@@ -104,7 +128,8 @@ main(int argc, char* argv[])
     cmd.AddValue("numUes", "Number of UEs on the serving cell", numUes);
     cmd.AddValue("leoAltKm", "Satellite altitude (km)", leoAltKm);
     cmd.AddValue("freqGHz", "Carrier frequency (GHz)", freqGHz);
-    cmd.AddValue("satEirpDbm", "Satellite EIRP / gNB Tx power (dBm)", satEirpDbm);
+    cmd.AddValue("satEirpDbm", "Satellite EIRP / gNB Tx power (dBm); -1 = backend default", satEirpDbm);
+    cmd.AddValue("radio", "Radio backend: nr (FR1) or mmwave", radio);
     cmd.AddValue("drxOn", "Enable connected-mode DRX gating", drxEnabled);
     cmd.AddValue("drxLongCycleMs", "DRX long cycle (ms)", drxLongCycleMs);
     cmd.AddValue("drxOnDurationMs", "DRX on-duration (ms)", drxOnDurationMs);
@@ -112,6 +137,14 @@ main(int argc, char* argv[])
     cmd.Parse(argc, argv);
     g_drxEnabled = drxEnabled;
     g_simTime = simSeconds;
+
+    // Backend-appropriate EIRP default: nr's Friis LEO link needs ~+15 dB vs
+    // mmwave, so honour the historical 55 dBm for mmwave but give nr 70 dBm.
+    const bool useNr = (radio == "nr");
+    if (satEirpDbm < 0.0)
+    {
+        satEirpDbm = useNr ? 70.0 : 55.0;
+    }
 
     NodeContainer satNodes;
     satNodes.Create(1);
@@ -143,6 +176,12 @@ main(int argc, char* argv[])
 
     // ----- real mmwave NR cell + measured traffic -----
     NtnRealStackHelper rs;
+    rs.SetRadioBackend(radio == "mmwave" ? NtnRealStackHelper::RadioBackend::Mmwave
+                                         : NtnRealStackHelper::RadioBackend::Nr);
+    if (radio != "mmwave")
+    {
+        rs.SetNumerology(1); // FR1 30 kHz SCS (nr backend only)
+    }
     rs.SetSimTime(Seconds(simSeconds));
     rs.SetOutputDir(outputDir);
     rs.SetRunTag("ntn-rrc-drx-data-traffic");
@@ -160,9 +199,7 @@ main(int argc, char* argv[])
     g_ta->SetSatelliteMobility(satMob);
     g_ta->SetReferencePosition(ntngeo::GeodeticToEcef(subLat, subLon, 0.0));
 
-    Ptr<mmwave::MmWaveEnbNetDevice> enb =
-        DynamicCast<mmwave::MmWaveEnbNetDevice>(rs.GetEnbDevices().Get(0));
-    const uint16_t cellId = enb ? enb->GetCellId() : 1;
+    const uint16_t cellId = rs.GetServingCellId(); // radio-agnostic (mmwave or nr gNB)
     g_sib19 = CreateObject<NtnSib19Broadcaster>();
     g_sib19->SetSatelliteMobility(satMob);
     g_sib19->SetTimingAdvance(g_ta);
@@ -184,25 +221,41 @@ main(int argc, char* argv[])
         g_drx->Start();
     }
 
-    std::printf("# ntn-rrc-drx-data-traffic (SIB19 + TA + DRX on a real mmwave NR cell)\n"
+    std::printf("# ntn-rrc-drx-data-traffic (SIB19 + TA + DRX on a real %s NR cell)\n"
                 "#   sim=%.0fs alt=%.0fkm freq=%.1fGHz EIRP=%.1fdBm DRX=%s "
                 "(long=%.0fms on=%.0fms)\n",
+                useNr ? "5G-LENA nr" : "mmwave",
                 simSeconds, leoAltKm, freqGHz, satEirpDbm, drxEnabled ? "on" : "off",
                 drxLongCycleMs, drxOnDurationMs);
 
     Simulator::Schedule(Seconds(2.0), &GeoTick);
+    // Poll the real DL byte counter once per DRX long cycle so genuine traffic
+    // drives the DRX state transitions (>= one long cycle avoids over-driving).
+    g_drxPollMs = drxLongCycleMs;
+    Simulator::Schedule(Seconds(1.0), &DrxPoll);
     Simulator::Stop(Seconds(simSeconds));
     Simulator::Run();
     rs.Collect();
     rs.WriteHealthReport();
 
-    const double dutyPct = drxEnabled ? 100.0 * drxOnDurationMs / drxLongCycleMs : 100.0;
+    // MEASURED awake fraction straight from the DRX state machine: the time the
+    // SM actually spent awake (Active + OnDuration), driven by real DL traffic
+    // via NotifyDataActivity(), divided by the simulated time. This replaces the
+    // old static drxOnDuration/drxLongCycle multiplier.
+    double awakeFrac = 1.0;
+    if (drxEnabled)
+    {
+        const double awakeS = g_drx->GetTimeInState(DrxState::Active).GetSeconds() +
+                              g_drx->GetTimeInState(DrxState::OnDuration).GetSeconds();
+        awakeFrac = (simSeconds > 0.0) ? awakeS / simSeconds : 0.0;
+    }
     const double measGoodput = rs.GetRxThroughputMbps();
-    std::printf("# === summary ===  DRX=%s (on-duty=%.0f%%)  measured SINR=%.2f dB  "
-                "measured TBLER=%.4f  measured goodput=%.3f Mbps  "
-                "DRX effective goodput=%.3f Mbps (power-saving trade-off)\n",
-                drxEnabled ? "on" : "off", dutyPct, rs.GetMeanDlSinrDb(), rs.GetMeanDlTbler(),
-                measGoodput, measGoodput * dutyPct / 100.0);
+    std::printf("# === summary ===  DRX=%s  measured awake fraction=%.1f%% (from DRX SM, "
+                "real-traffic driven)  measured SINR=%.2f dB  measured TBLER=%.4f  "
+                "measured goodput=%.3f Mbps  DRX effective goodput=%.3f Mbps "
+                "(power-saving trade-off)\n",
+                drxEnabled ? "on" : "off", 100.0 * awakeFrac, rs.GetMeanDlSinrDb(),
+                rs.GetMeanDlTbler(), measGoodput, measGoodput * awakeFrac);
     Simulator::Destroy();
     return 0;
 }

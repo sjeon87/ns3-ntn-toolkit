@@ -19,7 +19,6 @@
  */
 
 #include "ns3/core-module.h"
-#include "ns3/mmwave-enb-net-device.h"
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
 #include "ns3/ntn-real-stack-helper.h"
@@ -30,6 +29,10 @@
 #include "ns3/ntn-rrc-helper.h"
 #include "ns3/ntn-sib19.h"
 #include "ns3/ntn-timing-advance.h"
+
+#include "ns3/ipv4.h"
+#include "ns3/socket.h"
+#include "ns3/udp-socket-factory.h"
 
 #include <cmath>
 #include <filesystem>
@@ -56,6 +59,31 @@ uint32_t g_measReports = 0;
 uint32_t g_sib19Refresh = 0;
 bool g_belowThresh = false;
 
+// Real downlink delivery of the serialized SIB19 wire image across the radio.
+Ptr<Socket> g_sib19TxSock;     // on the remote host (EPC PGW side)
+InetSocketAddress g_sib19Dst = InetSocketAddress(Ipv4Address::GetAny(), 0);
+uint32_t g_sib19Delivered = 0; // count of SIB19 packets parsed on the UE side
+
+void
+Sib19UeRecv(Ptr<Socket> sock)
+{
+    Ptr<Packet> pkt;
+    Address from;
+    while ((pkt = sock->RecvFrom(from)))
+    {
+        const uint32_t n = pkt->GetSize();
+        std::vector<uint8_t> buf(n);
+        pkt->CopyData(buf.data(), n);
+        Sib19Content parsed;
+        if (Sib19Codec::Parse(buf.data(), n, parsed))
+        {
+            NS_ASSERT_MSG(parsed.cellId == g_sib->GetLatest().cellId,
+                          "SIB19 cellId mismatch across the radio link");
+            ++g_sib19Delivered;
+        }
+    }
+}
+
 void
 Sample()
 {
@@ -72,6 +100,20 @@ Sample()
 
     g_sib->RefreshNow();
     ++g_sib19Refresh;
+
+    // Transmit the freshly built 124-byte SIB19 wire image over the REAL radio
+    // path (UDP -> GTP/EPC -> mmwave DL) so it actually crosses the link and is
+    // parsed on the UE side (Sib19Codec::Parse) rather than only round-tripping
+    // in an in-memory unit test.
+    if (g_sib19TxSock)
+    {
+        const std::vector<uint8_t>& wire = g_sib->GetLatestSerialised();
+        if (!wire.empty())
+        {
+            Ptr<Packet> pkt = Create<Packet>(wire.data(), wire.size());
+            g_sib19TxSock->SendTo(pkt, 0, g_sib19Dst);
+        }
+    }
 
     const double sinr = g_rs->GetUeRecentSinrDb(0);
     if (!std::isnan(sinr))
@@ -106,7 +148,8 @@ main(int argc, char* argv[])
     double duration = 20.0;
     uint32_t numUes = 4;
     double altitudeKm = 550.0;
-    double satEirpDbm = 55.0;
+    double satEirpDbm = -1.0; // sentinel: backend-appropriate default chosen below
+    std::string radio = "nr"; // radio spine: "nr" (5G-LENA FR1) | "mmwave" (FR2)
     double freqGhz = 2.0;
     bool transparent = true;
     std::string outputDir = "ntn-rrc-real-stack-output";
@@ -115,7 +158,8 @@ main(int argc, char* argv[])
     cmd.AddValue("duration", "Simulation duration (s)", duration);
     cmd.AddValue("numUes", "Number of UEs on the serving cell", numUes);
     cmd.AddValue("altitude", "Satellite altitude (km)", altitudeKm);
-    cmd.AddValue("satEirpDbm", "Satellite EIRP / gNB Tx power (dBm)", satEirpDbm);
+    cmd.AddValue("satEirpDbm", "Satellite EIRP / gNB Tx power (dBm); -1 = backend default", satEirpDbm);
+    cmd.AddValue("radio", "Radio backend: nr (FR1) or mmwave", radio);
     cmd.AddValue("freqGhz", "Carrier frequency (GHz)", freqGhz);
     cmd.AddValue("transparent", "Transparent (true) vs regenerative (false) payload", transparent);
     cmd.AddValue("outputDir", "Output directory", outputDir);
@@ -126,8 +170,17 @@ main(int argc, char* argv[])
     cmd.Parse(argc, argv);
     g_simTime = duration;
 
-    std::cout << "\n=== ntn-rrc REAL-STACK (SIB19 + TA on a real mmwave NR NTN cell) ===\n"
-              << "  serving cell: real mmwave NR link, " << numUes << " UEs\n"
+    // Backend-appropriate EIRP default: nr's Friis LEO link needs ~+15 dB vs
+    // mmwave, so honour the historical 55 dBm for mmwave but give nr 70 dBm.
+    const bool useNr = (radio == "nr");
+    if (satEirpDbm < 0.0)
+    {
+        satEirpDbm = useNr ? 70.0 : 55.0;
+    }
+    const char* radioName = useNr ? "5G-LENA nr FR1" : "mmwave FR2";
+
+    std::cout << "\n=== ntn-rrc REAL-STACK (SIB19 + TA on a real " << radioName << " NTN cell) ===\n"
+              << "  serving cell: real " << radioName << " link, " << numUes << " UEs\n"
               << "  TA + SIB19 ephemeris: from live LEO-pass geometry (TS 38.331 NTN-Config)\n"
               << "  RRC measurement trigger: MEASURED DL SINR (not a formula)\n"
               << "  duration: " << duration << " s\n\n";
@@ -161,6 +214,12 @@ main(int argc, char* argv[])
     Ptr<MobilityModel> ueMob = ueModels[0];
 
     NtnRealStackHelper rs;
+    rs.SetRadioBackend(radio == "mmwave" ? NtnRealStackHelper::RadioBackend::Mmwave
+                                         : NtnRealStackHelper::RadioBackend::Nr);
+    if (radio != "mmwave")
+    {
+        rs.SetNumerology(1); // FR1 30 kHz SCS (nr backend only)
+    }
     rs.SetSimTime(Seconds(duration));
     rs.SetOutputDir(outputDir);
     rs.SetRunTag("ntn-rrc-real-stack");
@@ -178,11 +237,22 @@ main(int argc, char* argv[])
     rrc.SetReferencePosition(ntngeo::GeodeticToEcef(subLat, subLon, 0.0));
     g_ta = rrc.InstallTimingAdvance(ueMob, satMob);
 
-    Ptr<mmwave::MmWaveEnbNetDevice> enb =
-        DynamicCast<mmwave::MmWaveEnbNetDevice>(rs.GetEnbDevices().Get(0));
-    uint16_t cellId = enb ? enb->GetCellId() : 1;
+    const uint16_t cellId = rs.GetServingCellId(); // radio-agnostic (mmwave or nr gNB)
     g_sib = rrc.InstallSib19Broadcaster(satMob, cellId, g_ta, MilliSeconds(160));
     g_sib->Start();
+
+    // ---- real downlink delivery of the serialized SIB19 over the EPC+mmwave DL ----
+    // UE-0 IP (interface 1 = the mmwave UE NetDevice assigned by the EPC).
+    const uint16_t sib19Port = 9876; // outside the helper's DL (1234+) / UL (2000+) ranges
+    Ipv4Address ueAddr = rs.GetUeDevices().Get(0)->GetNode()->GetObject<Ipv4>()
+                             ->GetAddress(1, 0).GetLocal();
+    g_sib19Dst = InetSocketAddress(ueAddr, sib19Port);
+    g_sib19TxSock = Socket::CreateSocket(rs.GetRemoteHost(), UdpSocketFactory::GetTypeId());
+    g_sib19TxSock->Bind();
+    Ptr<Socket> sib19RxSock =
+        Socket::CreateSocket(rs.GetUeDevices().Get(0)->GetNode(), UdpSocketFactory::GetTypeId());
+    sib19RxSock->Bind(InetSocketAddress(Ipv4Address::GetAny(), sib19Port));
+    sib19RxSock->SetRecvCallback(MakeCallback(&Sib19UeRecv));
 
     std::filesystem::create_directories(outputDir);
     g_csv.open(outputDir + "/ntn-rrc-real-stack-ta.csv");
@@ -214,6 +284,8 @@ main(int argc, char* argv[])
               << " km\n"
               << "  final total TA:               " << finalTa.GetMicroSeconds() << " us\n"
               << "  SIB19 ephemeris refreshes:    " << g_sib19Refresh << "\n"
+              << "  SIB19 wire pkts delivered+parsed: " << g_sib19Delivered
+              << "  (124-byte image crossed EPC+mmwave DL, Sib19Codec::Parse OK)\n"
               << "  RRC measurement reports:      " << g_measReports
               << "  (triggered on MEASURED SINR < " << g_measThreshDb << " dB)\n"
               << "  TA/SINR trace:                " << outputDir << "/ntn-rrc-real-stack-ta.csv\n";

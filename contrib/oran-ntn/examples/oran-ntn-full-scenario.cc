@@ -132,9 +132,12 @@ struct SimParams
                                    // a UE over (sticky/hysteretic mobility); a
                                    // stranded UE rides past this to the Space
                                    // RIC's autonomous TTE<5 s trigger
-    double satEirpDbm = 55.0;      // shared by measured cells and the budget
+    double satEirpDbm = -1.0;      // sentinel: backend default chosen after parse
+                                   // (mmwave 55 / nr 70); shared by measured
+                                   // cells and the budget
     double freqGhz = 2.0;          // S-band (3GPP NR-NTN FR1)
     double bwMhz = 50.0;
+    std::string radio = "nr";      // radio backend: nr (FR1) or mmwave
     std::string outputDir = "oran-ntn-output";
     std::string conflictStrategy = "priority";
     bool enableSpaceRic = true;
@@ -325,7 +328,34 @@ class RealGeometryKpmFeed
                                                      satVel[servingSat], m_p.freqGhz * 1e9);
             const double tte =
                 (chosenTte >= 0.0) ? chosenTte : EstimateTteS(ue, servingSat, elev);
-            m_helper->InjectKpmReport(servingSat + 1, ue, sinr, rsrp, tte, elev, doppler);
+            // Anchored UEs ride the REAL mmwave cell: thread the measured
+            // throughput/bytes/TBLER from the live data plane into the KPM
+            // report so the RIC acts on measured goodput (Global invariant 2).
+            // Geometry-budget UEs have no radio -> keep the honest fallback.
+            double measThp = -1.0;
+            uint64_t measBytes = 0;
+            double measTbler = -1.0;
+            if (ue < m_anchoredUes && m_rs && std::string(provenance) == "phy-trace")
+            {
+                measBytes = m_rs->GetUeRxBytes(ue);
+                measTbler = m_rs->GetUeRecentTbler(ue);
+                if (std::isnan(measTbler))
+                {
+                    measTbler = -1.0;
+                }
+                // Per-UE goodput from the measured byte delta over the KPM
+                // interval, using the same (bytes*8)/(interval*1e6) the
+                // extractor uses. First tick has no prior -> fall back.
+                auto pit = m_lastRxBytes.find(ue);
+                if (pit != m_lastRxBytes.end() && measBytes >= pit->second)
+                {
+                    measThp = (measBytes - pit->second) * 8.0 /
+                              (m_p.kpmInterval * 1e6);
+                }
+                m_lastRxBytes[ue] = measBytes;
+            }
+            m_helper->InjectKpmReport(servingSat + 1, ue, sinr, rsrp, tte, elev, doppler,
+                                      measThp, measBytes, measTbler);
             LogRow(t, ue, servingSat + 1, "serving", sinr, rsrp, elev, doppler, tte,
                    provenance);
 
@@ -508,6 +538,7 @@ class RealGeometryKpmFeed
     std::vector<Ptr<OranNtnSpaceRic>>* m_spaceRics{nullptr};
     std::map<uint64_t, double> m_lastElev; // (ue,sat) -> last elevation
     std::map<uint32_t, uint32_t> m_serving; // ue -> serving sat (sticky mobility)
+    std::map<uint32_t, uint64_t> m_lastRxBytes; // ue -> last measured DL bytes
     std::ofstream m_csv;
     uint32_t m_coverageGaps{0};
 };
@@ -598,8 +629,9 @@ main(int argc, char* argv[])
                  "(sticky mobility; a stranded UE rides past it to the Space "
                  "RIC's autonomous TTE<5 s trigger)",
                  params.groundHoTteS);
-    cmd.AddValue("satEirpDbm", "Satellite EIRP (measured cells AND budget)",
+    cmd.AddValue("satEirpDbm", "Satellite EIRP (measured cells AND budget); -1 = backend default",
                  params.satEirpDbm);
+    cmd.AddValue("radio", "Radio backend: nr (FR1) or mmwave", params.radio);
     cmd.AddValue("freqGhz", "Carrier frequency (GHz)", params.freqGhz);
     cmd.AddValue("bwMhz", "Bandwidth (MHz)", params.bwMhz);
     cmd.AddValue("outputDir", "Output directory", params.outputDir);
@@ -610,6 +642,13 @@ main(int argc, char* argv[])
     cmd.AddValue("enableSpaceRic", "Enable Space RICs", params.enableSpaceRic);
     cmd.AddValue("enableFL", "Enable federated learning", params.enableFederatedLearning);
     cmd.Parse(argc, argv);
+
+    // nr's Friis LEO link needs ~70 dBm for a healthy SINR; mmwave keeps 55.
+    // This value is shared by the measured cell(s) and the geometry budget.
+    if (params.satEirpDbm < 0.0)
+    {
+        params.satEirpDbm = (params.radio == "mmwave") ? 55.0 : 70.0;
+    }
 
     const uint32_t totalSats = params.numPlanes * params.satsPerPlane;
     params.numRealCells = std::min(params.numRealCells, totalSats);
@@ -866,6 +905,12 @@ main(int argc, char* argv[])
         for (uint32_t u = 0; u < anchoredUes; ++u)
         {
             realUes.Add(ueNodes.Get(u));
+        }
+        rs.SetRadioBackend(params.radio == "mmwave" ? NtnRealStackHelper::RadioBackend::Mmwave
+                                                    : NtnRealStackHelper::RadioBackend::Nr);
+        if (params.radio != "mmwave")
+        {
+            rs.SetNumerology(1); // FR1 30 kHz SCS
         }
         rs.SetSimTime(Seconds(params.duration));
         rs.SetOutputDir(params.outputDir);

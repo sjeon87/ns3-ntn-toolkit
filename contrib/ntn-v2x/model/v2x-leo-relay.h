@@ -10,8 +10,12 @@
  * SNR within `MaxV2vRangeM` metres.
  *
  * The model is deliberately simple — relay assignment is recomputed per
- * tick — but the API matches what a real L2/L3 mode-3 sidelink scheduler
- * would expose. Slot-level sidelink scheduling is not in scope for W7.
+ * tick — but the API matches what a real L2/L3 NR sidelink Mode 1
+ * (gNB-scheduled) / Mode 2 (autonomous) scheduler (3GPP TS 38.300 Cl.16,
+ * Rel-16/17) would expose. Slot-level sidelink scheduling is not in scope
+ * for W7. This is an abstracted system-level relay; it does NOT model
+ * PSCCH/PSSCH/PSFCH or sidelink HARQ (TS 38.211/212/213/214) and is
+ * therefore non-PHY-conformant.
  */
 #ifndef NTN_V2X_LEO_RELAY_H
 #define NTN_V2X_LEO_RELAY_H
@@ -54,6 +58,12 @@ class V2xLeoRelay : public Object
 
     void RegisterVehicle(const std::string& id, Ptr<MobilityModel> mob);
 
+    /// Per-vehicle NLOS blockage (canyon / foliage / superstructure) subtracted
+    /// from that vehicle's direct LEO SNR — same 3GPP-style shadowing term the
+    /// measured-radio recipe (ntn-v2x-real-stack) applies, so a shadowed vehicle
+    /// genuinely needs to relay. 0 dB (default) = clear line of sight.
+    void SetVehicleBlockageDb(const std::string& id, double blockageDb);
+
     /// One-shot evaluation: returns relay decisions for all vehicles.
     std::vector<RelayDecision> EvaluateAll() const;
 
@@ -63,6 +73,7 @@ class V2xLeoRelay : public Object
     Ptr<V2xLeoDirect> m_direct;
     Ptr<MobilityModel> m_sat;
     std::map<std::string, Ptr<MobilityModel>> m_vehicles;
+    std::map<std::string, double> m_blockageDb; ///< per-vehicle NLOS shadowing
     double m_maxV2vRangeM{1500.0};
     double m_minDirectSnrDb{6.0};
 };

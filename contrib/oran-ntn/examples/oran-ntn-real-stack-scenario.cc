@@ -31,7 +31,6 @@
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
 
-#include "ns3/mmwave-enb-net-device.h"
 #include "ns3/ntn-real-stack-helper.h"
 #include "ns3/ntn-tr38811-mobility-model.h"
 #include "ns3/oran-ntn-a1-interface.h"
@@ -65,10 +64,11 @@ main(int argc, char* argv[])
     uint32_t numUes = 6;
     uint32_t numSats = 6;        // 1 serving + candidates, all on real SGP4 orbits
     double altitudeKm = 550.0;
-    double satEirpDbm = 55.0;
+    double satEirpDbm = -1.0; // sentinel: backend-appropriate default chosen below
     double freqGhz = 2.0;
     double bwMhz = 50.0;
     double minElevDeg = 10.0;
+    std::string radio = "nr"; // radio backend: nr (FR1) or mmwave
     std::string outputDir = "oran-ntn-real-stack-output";
     std::string conflictStrategy = "priority";
 
@@ -77,7 +77,8 @@ main(int argc, char* argv[])
     cmd.AddValue("numUes", "Number of TR 38.811 UEs on the serving cell", numUes);
     cmd.AddValue("numSats", "Number of satellites (1 serving + candidates)", numSats);
     cmd.AddValue("altitude", "Constellation altitude (km)", altitudeKm);
-    cmd.AddValue("satEirpDbm", "Satellite EIRP / gNB Tx power (dBm)", satEirpDbm);
+    cmd.AddValue("satEirpDbm", "Satellite EIRP / gNB Tx power (dBm); -1 = backend default", satEirpDbm);
+    cmd.AddValue("radio", "Radio backend: nr (FR1) or mmwave", radio);
     cmd.AddValue("freqGhz", "Carrier frequency (GHz)", freqGhz);
     cmd.AddValue("bwMhz", "Bandwidth (MHz)", bwMhz);
     cmd.AddValue("minElev", "Min service elevation (deg)", minElevDeg);
@@ -88,6 +89,12 @@ main(int argc, char* argv[])
     cmd.AddValue("netSim", "NetSimulyzer 3D JSON output (empty=off)", netSimOut);
     cmd.AddValue("czml", "Cesium CZML 3D output (empty=off)", czmlOut);
     cmd.Parse(argc, argv);
+
+    // nr's Friis LEO link needs ~70 dBm for a healthy SINR; mmwave keeps 55.
+    if (satEirpDbm < 0.0)
+    {
+        satEirpDbm = (radio == "mmwave") ? 55.0 : 70.0;
+    }
 
     std::cout << "\n=== O-RAN NTN REAL-STACK scenario (real SGP4 orbits + TR 38.811 UEs) ===\n"
               << "  serving cell: real mmwave NR link, " << numUes << " UEs\n"
@@ -130,6 +137,12 @@ main(int argc, char* argv[])
     // ---- Real mmwave NTN access link on the serving satellite ----
     NodeContainer servingGnb(satNodes.Get(0));
     NtnRealStackHelper rs;
+    rs.SetRadioBackend(radio == "mmwave" ? NtnRealStackHelper::RadioBackend::Mmwave
+                                         : NtnRealStackHelper::RadioBackend::Nr);
+    if (radio != "mmwave")
+    {
+        rs.SetNumerology(1); // FR1 30 kHz SCS
+    }
     rs.SetSimTime(Seconds(duration));
     rs.SetOutputDir(outputDir);
     rs.SetRunTag("oran-ntn-real-stack");
@@ -167,6 +180,8 @@ main(int argc, char* argv[])
     // real elevation rate. Candidates report real elevation + a Friis-ratio
     // SINR prediction off the measured baseline (flagged prediction by design).
     std::map<uint32_t, double> lastElev; // satIdx -> last elevation (for d/dt)
+    std::map<uint32_t, uint64_t> lastRxBytes; // ue -> last measured DL bytes
+    const double kpmIntervalS = 0.1; // matches RegisterPeriodicCallback below
     auto kpmTick = [&, minElevDeg](Time) {
         for (uint32_t ue = 0; ue < numUes; ++ue)
         {
@@ -193,7 +208,23 @@ main(int argc, char* argv[])
             const double tte = (elevRate < -1e-3)
                                    ? std::max(1.0, (elev - minElevDeg) / -elevRate)
                                    : 600.0; // rising/flat: bounded "long" TTE
-            helper->InjectKpmReport(1, ue, sinr, sinr - 95.0, tte, elev, doppler);
+            // Serving cell rides the REAL radio: thread measured
+            // bytes/TBLER/goodput into the KPM report (Global invariant 2).
+            const uint64_t rxBytes = rs.GetUeRxBytes(ue);
+            double measTbler = rs.GetUeRecentTbler(ue);
+            if (std::isnan(measTbler))
+            {
+                measTbler = -1.0;
+            }
+            double measThp = -1.0;
+            if (auto bit = lastRxBytes.find(ue);
+                bit != lastRxBytes.end() && rxBytes >= bit->second)
+            {
+                measThp = (rxBytes - bit->second) * 8.0 / (kpmIntervalS * 1e6);
+            }
+            lastRxBytes[ue] = rxBytes;
+            helper->InjectKpmReport(1, ue, sinr, sinr - 95.0, tte, elev, doppler,
+                                    measThp, rxBytes, measTbler);
 
             // One ephemeris-predicted candidate per UE (round-robin).
             const uint32_t candIdx = 1 + (ue % std::max(1u, numSats - 1));
