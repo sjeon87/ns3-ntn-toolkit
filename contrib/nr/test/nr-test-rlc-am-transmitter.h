@@ -10,8 +10,12 @@
 #define NR_TEST_RLC_AM_TRANSMITTER_H
 
 #include "ns3/nstime.h"
+#include "ns3/packet.h"
 #include "ns3/ptr.h"
 #include "ns3/test.h"
+
+#include <string>
+#include <vector>
 
 namespace ns3
 {
@@ -148,7 +152,39 @@ class NrRlcAmTransmitterConcatenationTestCase : public NrRlcAmTransmitterTestCas
 /**
  * \ingroup nr-test
  *
- * \brief Test 4.1.1.4 Test checks functionality of Report Buffer Status by
+ * \brief Test 4.1.1.4 Test that retransmitted AMD PDUs are resegmented when the
+ * Tx opportunity is smaller than the original PDU (TS 36.322 5.2.1), and that
+ * the receiver reassembles the segments.
+ */
+class NrRlcAmTransmitterResegmentationTestCase : public NrRlcAmTransmitterTestCase
+{
+  public:
+    /**
+     * Constructor
+     *
+     * \param name the reference name
+     */
+    NrRlcAmTransmitterResegmentationTestCase(std::string name);
+    NrRlcAmTransmitterResegmentationTestCase();
+    ~NrRlcAmTransmitterResegmentationTestCase() override;
+
+  private:
+    void DoRun() override;
+
+    Ptr<NrTestPdcp> m_rxPdcp; ///< receive-side PDCP stub
+    Ptr<NrRlc> m_rxRlc;       ///< receive-side RLC AM entity
+    /// Lossy TX->RX forwarder: drops the first full-size AMD PDU so the
+    /// receiver is forced to NACK SN 0; forwards resegments and records
+    /// their payloads for the SO-contiguity and reassembly checks.
+    class TxToRxMacProvider;
+    /// Lossless RX->TX forwarder for STATUS PDUs.
+    class RxToTxMacProvider;
+};
+
+/**
+ * \ingroup nr-test
+ *
+ * \brief Test 4.1.1.5 Test checks functionality of Report Buffer Status by
  * testing primitive parameters.
  */
 class NrRlcAmTransmitterReportBufferStatusTestCase : public NrRlcAmTransmitterTestCase

@@ -119,6 +119,15 @@ class NrRlcAm : public NrRlc
 
     std::vector<TxPdu> m_txonBuffer; ///< Transmission buffer
 
+    /// RetxSegPdu structure: holds the not-yet-sent remainder of a resegmented
+    /// AMD PDU (TS 36.322 5.2.1). Indexed by SN value like m_retxBuffer.
+    struct RetxSegPdu
+    {
+        Ptr<Packet> m_pdu;    ///< PDU remainder (with resegmented header) or nullptr
+        uint16_t m_retxCount; ///< retransmit count
+        bool m_lastSegSent;   ///< all segments sent, waiting for ACK
+    };
+
     /// RetxPdu structure
     struct RetxPdu
     {
@@ -131,6 +140,7 @@ class NrRlcAm : public NrRlc
                                        ///< that have not been acked but are not considered
                                        ///< for retransmission
     std::vector<RetxPdu> m_retxBuffer; ///< Buffer for PDUs considered for retransmission
+    std::vector<RetxSegPdu> m_retxSegBuffer; ///< Buffer for AM PDU resegments not yet sent
 
     uint32_t m_maxTxBufferSize; ///< maximum transmission buffer size
     uint32_t m_txonBufferSize;  ///< transmit on buffer size

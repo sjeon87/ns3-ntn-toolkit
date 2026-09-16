@@ -10,7 +10,9 @@
 
 #include "nr-test-entities.h"
 
+#include "ns3/callback.h"
 #include "ns3/log.h"
+#include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-rlc-am.h"
 #include "ns3/nr-rlc-header.h"
 #include "ns3/simulator.h"
@@ -34,6 +36,8 @@ NrRlcAmTransmitterTestSuite::NrRlcAmTransmitterTestSuite()
     AddTestCase(new NrRlcAmTransmitterSegmentationTestCase("Segmentation"),
                 TestCase::Duration::QUICK);
     AddTestCase(new NrRlcAmTransmitterConcatenationTestCase("Concatenation"),
+                TestCase::Duration::QUICK);
+    AddTestCase(new NrRlcAmTransmitterResegmentationTestCase("Resegmentation"),
                 TestCase::Duration::QUICK);
     AddTestCase(new NrRlcAmTransmitterReportBufferStatusTestCase("ReportBufferStatus primitive"),
                 TestCase::Duration::QUICK);
@@ -300,5 +304,244 @@ NrRlcAmTransmitterReportBufferStatusTestCase::DoRun()
 
     Simulator::Stop(Seconds(2));
     Simulator::Run();
+    Simulator::Destroy();
+}
+
+/**
+ * Test 4.1.1.4 Resegmentation of retransmitted AMD PDUs (TS 36.322 5.2.1)
+ *
+ * A 20-byte SDU is transmitted once in a 24-byte opportunity (4-byte AM
+ * header + 20-byte payload) with the poll bit set, since the txon buffer
+ * drains. The forwarder drops the original, so the receiver never sees the
+ * poll and sends no STATUS; instead the TX poll-retransmit timer expires
+ * (TS 36.322 5.2.2.3) and moves the PDU to the retx buffer. Three subsequent
+ * 12-byte opportunities are each too small for the 24 B original, so each
+ * must carry an RLC PDU segment (RF=1) with 8/8/4 B of payload. The SO chain
+ * (0/8/16, LSF 0/0/1) must tile the original payload exactly once; the
+ * receiver reassembles the segments and delivers the SDU to PDCP.
+ */
+NrRlcAmTransmitterResegmentationTestCase::NrRlcAmTransmitterResegmentationTestCase(
+    std::string name)
+    : NrRlcAmTransmitterTestCase(name)
+{
+}
+
+NrRlcAmTransmitterResegmentationTestCase::NrRlcAmTransmitterResegmentationTestCase()
+    : NrRlcAmTransmitterTestCase("Resegmentation")
+{
+}
+
+NrRlcAmTransmitterResegmentationTestCase::~NrRlcAmTransmitterResegmentationTestCase()
+{
+}
+
+/**
+ * Lossy TX->RX MAC SAP provider for the resegmentation test.
+ *
+ * Drops the first full-size AMD PDU (RF=0) so the receiver is forced to NACK
+ * SN 0; forwards every resegment (RF=1) and records the segment payloads for
+ * the SO-contiguity and reassembly checks.
+ */
+class NrRlcAmTransmitterResegmentationTestCase::TxToRxMacProvider : public NrMacSapProvider
+{
+  public:
+    TxToRxMacProvider(NrRlcAmTransmitterResegmentationTestCase* testCase)
+        : m_testCase(testCase)
+    {
+    }
+
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        Ptr<Packet> copy = params.pdu->Copy();
+        NrRlcAmHeader header;
+        copy->RemoveHeader(header);
+        if (header.IsDataPdu() && header.GetResegmentationFlag() == NrRlcAmHeader::PDU)
+        {
+            return; // lose the original on purpose; resegments must recover it
+        }
+        if (header.IsDataPdu())
+        {
+            uint32_t len = copy->GetSize();
+            auto buf = new uint8_t[len];
+            copy->CopyData(buf, len);
+            m_segData.emplace_back(reinterpret_cast<char*>(buf), len);
+            delete[] buf;
+            m_segSo.push_back(header.GetSegmentOffset());
+            m_segLsf.push_back(header.GetLastSegmentFlag());
+        }
+        NrMacSapUser::ReceivePduParameters rxPduParams;
+        rxPduParams.p = params.pdu->Copy();
+        rxPduParams.rnti = params.rnti;
+        rxPduParams.lcid = params.lcid;
+        Simulator::ScheduleNow(&NrMacSapUser::ReceivePdu,
+                               m_testCase->m_rxRlc->GetNrMacSapUser(),
+                               rxPduParams);
+    }
+
+    void ReportBufferStatus(ReportBufferStatusParameters params) override
+    {
+        // Small (12 B) grants are scheduled explicitly by the test body.
+        (void)params;
+    }
+
+    std::vector<std::string> m_segData; ///< forwarded segment payloads
+    std::vector<uint16_t> m_segSo;      ///< forwarded segment offsets
+    std::vector<uint8_t> m_segLsf;      ///< forwarded segment LSF flags
+
+  private:
+    NrRlcAmTransmitterResegmentationTestCase* m_testCase;
+};
+
+/**
+ * Lossless RX->TX MAC SAP provider for the resegmentation test: forwards
+ * STATUS PDUs back to the TX RLC.
+ */
+class NrRlcAmTransmitterResegmentationTestCase::RxToTxMacProvider : public NrMacSapProvider
+{
+  public:
+    RxToTxMacProvider(NrRlcAmTransmitterResegmentationTestCase* testCase)
+        : m_testCase(testCase),
+          m_statusCount(0)
+    {
+    }
+
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        Ptr<Packet> copy = params.pdu->Copy();
+        NrRlcAmHeader header;
+        copy->RemoveHeader(header);
+        if (header.IsControlPdu())
+        {
+            m_statusCount++;
+        }
+        NrMacSapUser::ReceivePduParameters rxPduParams;
+        rxPduParams.p = params.pdu->Copy();
+        rxPduParams.rnti = params.rnti;
+        rxPduParams.lcid = params.lcid;
+        Simulator::ScheduleNow(&NrMacSapUser::ReceivePdu,
+                               m_testCase->txRlc->GetNrMacSapUser(),
+                               rxPduParams);
+    }
+
+    void ReportBufferStatus(ReportBufferStatusParameters params) override
+    {
+        (void)params;
+    }
+
+    uint32_t m_statusCount; ///< number of STATUS PDUs forwarded
+
+  private:
+    NrRlcAmTransmitterResegmentationTestCase* m_testCase;
+};
+
+void
+NrRlcAmTransmitterResegmentationTestCase::DoRun()
+{
+    uint16_t rnti = 1111;
+    uint8_t lcid = 222;
+
+    Packet::EnablePrinting();
+
+    txPdcp = CreateObject<NrTestPdcp>();
+    txRlc = CreateObject<NrRlcAm>();
+    txRlc->SetRnti(rnti);
+    txRlc->SetLcId(lcid);
+    txPdcp->SetNrRlcSapProvider(txRlc->GetNrRlcSapProvider());
+    txRlc->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+    auto txMacProvider = new TxToRxMacProvider(this);
+    txRlc->SetNrMacSapProvider(txMacProvider);
+    txMac = CreateObject<NrTestMac>();
+    txMac->SetNrMacSapUser(txRlc->GetNrMacSapUser());
+
+    m_rxPdcp = CreateObject<NrTestPdcp>();
+    m_rxRlc = CreateObject<NrRlcAm>();
+    m_rxRlc->SetRnti(rnti);
+    m_rxRlc->SetLcId(lcid);
+    m_rxPdcp->SetNrRlcSapProvider(m_rxRlc->GetNrRlcSapProvider());
+    m_rxRlc->SetNrRlcSapUser(m_rxPdcp->GetNrRlcSapUser());
+    auto rxMacProvider = new RxToTxMacProvider(this);
+    m_rxRlc->SetNrMacSapProvider(rxMacProvider);
+    auto rxMacStub = CreateObject<NrTestMac>();
+    rxMacStub->SetNrMacSapUser(m_rxRlc->GetNrMacSapUser());
+
+    txPdcp->SendData(Seconds(0.100), "ABCDEFGHIJKLMNOPQRST");
+    // Full-size opportunity: whole 20 B SDU goes out as one PDU (4 B AM
+    // header) with the poll bit set, since the txon buffer drains. The
+    // forwarder drops it, so the receiver never sees the poll and sends no
+    // STATUS; the TX poll-retransmit timer (20 ms default) then moves the
+    // PDU to the retx buffer per TS 36.322 5.2.2.3.
+    NrMacSapUser::TxOpportunityParameters txOp24(24, 0, 0, 0, rnti, lcid);
+    Simulator::Schedule(Seconds(0.150),
+                        &NrMacSapUser::NotifyTxOpportunity,
+                        txRlc->GetNrMacSapUser(),
+                        txOp24);
+    // Small opportunities for the retransmission: each is too small for the
+    // 24 B original, forcing an RLC PDU segment (RF=1, TS 36.322 5.2.1)
+    // with 8/8/4 B of payload.
+    NrMacSapUser::TxOpportunityParameters txOp12(12, 0, 0, 0, rnti, lcid);
+    Simulator::Schedule(Seconds(0.300),
+                        &NrMacSapUser::NotifyTxOpportunity,
+                        txRlc->GetNrMacSapUser(),
+                        txOp12);
+    Simulator::Schedule(Seconds(0.400),
+                        &NrMacSapUser::NotifyTxOpportunity,
+                        txRlc->GetNrMacSapUser(),
+                        txOp12);
+    Simulator::Schedule(Seconds(0.500),
+                        &NrMacSapUser::NotifyTxOpportunity,
+                        txRlc->GetNrMacSapUser(),
+                        txOp12);
+    // Let the receiver answer the poll (set on the first segment) with a
+    // STATUS PDU once all segments are in.
+    NrMacSapUser::TxOpportunityParameters txOpStatus(16, 0, 0, 0, rnti, lcid);
+    Simulator::Schedule(Seconds(0.700),
+                        &NrMacSapUser::NotifyTxOpportunity,
+                        m_rxRlc->GetNrMacSapUser(),
+                        txOpStatus);
+
+    Simulator::Stop(Seconds(1.0));
+    Simulator::Run();
+
+    NS_TEST_ASSERT_MSG_GT(rxMacProvider->m_statusCount,
+                          0,
+                          "receiver never sent a STATUS PDU");
+    NS_TEST_ASSERT_MSG_EQ(txMacProvider->m_segData.size(),
+                          3,
+                          "expected exactly three resegments, got "
+                              << txMacProvider->m_segData.size());
+    if (txMacProvider->m_segData.size() == 3)
+    {
+        // SO chain must tile the original 20 B payload exactly once.
+        NS_TEST_ASSERT_MSG_EQ(txMacProvider->m_segSo[0], 0, "first segment SO != 0");
+        NS_TEST_ASSERT_MSG_EQ(txMacProvider->m_segLsf[0],
+                              NrRlcAmHeader::NO_LAST_PDU_SEGMENT,
+                              "first segment must not set LSF");
+        NS_TEST_ASSERT_MSG_EQ(txMacProvider->m_segLsf[1],
+                              NrRlcAmHeader::NO_LAST_PDU_SEGMENT,
+                              "middle segment must not set LSF");
+        NS_TEST_ASSERT_MSG_EQ(txMacProvider->m_segLsf[2],
+                              NrRlcAmHeader::LAST_PDU_SEGMENT,
+                              "last segment must set LSF");
+        for (size_t i = 0; i + 1 < txMacProvider->m_segData.size(); ++i)
+        {
+            NS_TEST_ASSERT_MSG_EQ(
+                txMacProvider->m_segSo[i + 1],
+                txMacProvider->m_segSo[i] +
+                    static_cast<uint16_t>(txMacProvider->m_segData[i].size()),
+                "segment SO chain is not contiguous");
+        }
+        std::string reassembled = txMacProvider->m_segData[0] + txMacProvider->m_segData[1] +
+                                  txMacProvider->m_segData[2];
+        NS_TEST_ASSERT_MSG_EQ(reassembled,
+                              "ABCDEFGHIJKLMNOPQRST",
+                              "reassembled segments do not match original SDU");
+    }
+    NS_TEST_ASSERT_MSG_EQ(m_rxPdcp->GetDataReceived(),
+                          "ABCDEFGHIJKLMNOPQRST",
+                          "RX PDCP did not receive the reassembled SDU");
+
+    delete txMacProvider;
+    delete rxMacProvider;
+
     Simulator::Destroy();
 }

@@ -12,6 +12,7 @@
 #include "nr-rlc-tag.h"
 
 #include "ns3/log.h"
+#include "ns3/fatal-error.h"
 #include "ns3/simulator.h"
 
 namespace ns3
@@ -27,6 +28,7 @@ NrRlcAm::NrRlcAm()
 
     // Buffers
     m_txonBufferSize = 0;
+    m_retxSegBuffer.resize(1024);
     m_retxBuffer.resize(1024);
     m_retxBufferSize = 0;
     m_txedBuffer.resize(1024);
@@ -132,6 +134,7 @@ NrRlcAm::DoDispose()
     m_txedBufferSize = 0;
     m_retxBuffer.clear();
     m_retxBufferSize = 0;
+    m_retxSegBuffer.clear();
     m_rxonBuffer.clear();
     m_sdusBuffer.clear();
     m_keepS0 = nullptr;
@@ -296,10 +299,28 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
             NS_LOG_LOGIC("SN = " << seqNumberValue << " m_pdu "
                                  << m_retxBuffer.at(seqNumberValue).m_pdu);
 
-            if (m_retxBuffer.at(seqNumberValue).m_pdu)
+            if (m_retxSegBuffer.at(seqNumberValue).m_lastSegSent)
             {
-                Ptr<Packet> packet = m_retxBuffer.at(seqNumberValue).m_pdu->Copy();
+                return; // all segments sent, need to wait for ACK or reorder timer to expire
+            }
 
+            Ptr<Packet> packet;
+            bool segment = false;
+            if (m_retxSegBuffer.at(seqNumberValue).m_pdu)
+            {
+                packet = m_retxSegBuffer.at(seqNumberValue).m_pdu->Copy();
+                segment = true;
+            }
+            else if (m_retxBuffer.at(seqNumberValue).m_pdu)
+            {
+                packet = m_retxBuffer.at(seqNumberValue).m_pdu->Copy();
+            }
+            else
+            {
+                continue;
+            }
+
+            {
                 if ((packet->GetSize() <= txOpParams.bytes) ||
                     m_txOpportunityForRetxAlwaysBigEnough)
                 {
@@ -307,6 +328,20 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
                     NrRlcAmHeader rlcAmHeader;
                     packet->RemoveHeader(rlcAmHeader);
                     NS_LOG_LOGIC("old AM RLC header: " << rlcAmHeader);
+
+                    if (segment)
+                    {
+                        NS_LOG_INFO("Sending last RLC PDU segment, sn= "
+                                    << seqNumberValue
+                                    << " offset= " << rlcAmHeader.GetSegmentOffset() << " size= "
+                                    << rlcAmHeader.GetLastOffset() -
+                                           rlcAmHeader.GetSegmentOffset());
+                        // opportunity is large enough to transmit remaining segment, so clear
+                        // segment buffer
+                        m_retxSegBuffer.at(seqNumberValue).m_pdu = nullptr;
+                        m_retxSegBuffer.at(seqNumberValue).m_lastSegSent = true;
+                        rlcAmHeader.SetLastSegmentFlag(NrRlcAmHeader::LAST_PDU_SEGMENT);
+                    }
 
                     // Calculate the Polling Bit (5.2.2.1)
                     rlcAmHeader.SetPollingBit(NrRlcAmHeader::STATUS_REPORT_NOT_REQUESTED);
@@ -392,22 +427,132 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
                     m_retxBuffer.at(seqNumberValue).m_retxCount = 0;
                     m_retxBuffer.at(seqNumberValue).m_waitingSince = MilliSeconds(0);
 
+                    // reset segment buffer
+                    m_retxSegBuffer.at(seqNumberValue).m_pdu = nullptr;
+                    m_retxSegBuffer.at(seqNumberValue).m_retxCount = 0;
+                    m_retxSegBuffer.at(seqNumberValue).m_lastSegSent = false;
+
                     NS_LOG_LOGIC("retxBufferSize = " << m_retxBufferSize);
 
                     return;
                 }
                 else
                 {
-                    NS_LOG_LOGIC("TxOpportunity (size = "
-                                 << txOpParams.bytes
-                                 << ") too small for retransmission of the packet (size = "
-                                 << packet->GetSize() << ")");
-                    NS_LOG_LOGIC("Waiting for bigger TxOpportunity");
+                    // According to 5.2.1, the data field is left as is, but we rebuild the header
+                    NrRlcAmHeader firstSegHdr;
+                    packet->RemoveHeader(firstSegHdr);
+                    NS_LOG_LOGIC("old AM RLC header: " << firstSegHdr);
+
+                    // Calculate the Polling Bit (5.2.2.1)
+                    firstSegHdr.SetPollingBit(NrRlcAmHeader::STATUS_REPORT_NOT_REQUESTED);
+
+                    NS_LOG_LOGIC("polling conditions: m_txonBuffer.empty="
+                                 << m_txonBuffer.empty() << " retxBufferSize=" << m_retxBufferSize
+                                 << " packet->GetSize ()=" << packet->GetSize());
+                    if (((m_txonBuffer.empty()) &&
+                         (m_retxBufferSize ==
+                          packet->GetSize() + firstSegHdr.GetSerializedSize())) ||
+                        (m_vtS >= m_vtMs) || m_pollRetransmitTimerJustExpired)
+                    {
+                        m_pollRetransmitTimerJustExpired = false;
+                        firstSegHdr.SetPollingBit(NrRlcAmHeader::STATUS_REPORT_IS_REQUESTED);
+                        m_pduWithoutPoll = 0;
+                        m_byteWithoutPoll = 0;
+
+                        m_pollSn = m_vtS - 1;
+                        NS_LOG_LOGIC("New POLL_SN = " << m_pollSn);
+
+                        if (!m_pollRetransmitTimer.IsPending())
+                        {
+                            NS_LOG_LOGIC("Start PollRetransmit timer");
+
+                            m_pollRetransmitTimer =
+                                Simulator::Schedule(m_pollRetransmitTimerValue,
+                                                    &NrRlcAm::ExpirePollRetransmitTimer,
+                                                    this);
+                        }
+                        else
+                        {
+                            NS_LOG_LOGIC("Restart PollRetransmit timer");
+
+                            m_pollRetransmitTimer.Cancel();
+                            m_pollRetransmitTimer =
+                                Simulator::Schedule(m_pollRetransmitTimerValue,
+                                                    &NrRlcAm::ExpirePollRetransmitTimer,
+                                                    this);
+                        }
+                    }
+
+                    // set flags
+                    firstSegHdr.SetResegmentationFlag(NrRlcAmHeader::SEGMENT);
+                    firstSegHdr.SetLastSegmentFlag(NrRlcAmHeader::NO_LAST_PDU_SEGMENT);
+
+                    // build header for second segment
+                    NrRlcAmHeader nextSegHdr = firstSegHdr;
+
+                    if (!segment)
+                    {
+                        firstSegHdr.SetSegmentOffset(0);
+                    }
+
+                    if (txOpParams.bytes < firstSegHdr.GetSerializedSize())
+                    {
+                        return;
+                    }
+
+                    // segment packet
+                    uint16_t firstPduSegSize = txOpParams.bytes - firstSegHdr.GetSerializedSize();
+                    NS_ASSERT_MSG(packet->GetSize() > firstPduSegSize,
+                                  "no room left to resegment (packet "
+                                      << packet->GetSize() << "B, TxOpp " << txOpParams.bytes
+                                      << "B, hdr " << firstSegHdr.GetSerializedSize() << "B)");
+                    uint16_t nextPduSegSize = packet->GetSize() - firstPduSegSize;
+                    Ptr<Packet> firstSeg = packet->CreateFragment(0, firstPduSegSize);
+                    Ptr<Packet> nextSeg = packet->CreateFragment(firstPduSegSize, nextPduSegSize);
+
+                    nextSegHdr.SetSegmentOffset(firstSegHdr.GetSegmentOffset() + firstPduSegSize);
+
+                    firstSeg->AddHeader(firstSegHdr);
+                    nextSeg->AddHeader(nextSegHdr);
+
+                    // add next segment to reTX segment buffer
+                    m_retxSegBuffer.at(seqNumberValue).m_pdu = nextSeg;
+
+                    NS_LOG_LOGIC("new AM RLC header: " << firstSegHdr);
+
+                    NS_LOG_INFO("Sending RLC PDU segment, sn= "
+                                << seqNumberValue
+                                << " offset= " << firstSegHdr.GetSegmentOffset()
+                                << " size= " << firstPduSegSize);
+
+                    if (firstSeg->GetSize() > txOpParams.bytes)
+                    {
+                        NS_FATAL_ERROR("PDU segment larger than Tx opportunity ("
+                                       << firstSeg->GetSize() << " > " << txOpParams.bytes << ")");
+                    }
+
+                    NrRlcTag rlcTag;
+                    rlcTag.SetSenderTimestamp(Simulator::Now());
+                    firstSeg->AddByteTag(rlcTag, 1, firstSegHdr.GetSerializedSize());
+
+                    // Send RLC PDU to MAC layer
+                    NrMacSapProvider::TransmitPduParameters params;
+                    params.pdu = firstSeg;
+                    params.rnti = m_rnti;
+                    params.lcid = m_lcid;
+                    params.layer = txOpParams.layer;
+                    params.harqProcessId = txOpParams.harqId;
+                    params.componentCarrierId = txOpParams.componentCarrierId;
+
+                    m_macSapProvider->TransmitPdu(params);
+
+                    NS_LOG_LOGIC("retxBufferSize = " << m_retxBufferSize);
+
                     return;
                 }
             }
         }
-        NS_ASSERT_MSG(false, "m_retxBufferSize > 0, but no PDU considered for retx found");
+        NS_ASSERT_MSG(m_retxBufferSize > 0, "m_retxBufferSize > 0, but no PDU for retx found");
     }
     else if (m_txonBufferSize > 0)
     {
@@ -904,26 +1049,79 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
             NS_LOG_LOGIC("PDU discarded");
             return;
         }
+
+        // - if some byte segments of the AMD PDU contained in the RLC data PDU have been
+        // received before:
+        //         - discard the duplicate byte segments.
+        auto rxonIt = m_rxonBuffer.find(seqNumber.GetValue());
+        if (rxonIt != m_rxonBuffer.end())
+        {
+            NS_ASSERT(!rxonIt->second.m_byteSegments.empty());
+            NS_LOG_LOGIC("Received duplicate SN");
+
+            if (rlcAmHeader.GetResegmentationFlag() == NrRlcAmHeader::SEGMENT)
+            {
+                NS_LOG_LOGIC("Received PDU segment");
+                NS_LOG_INFO("RLC AM PDU segment received, offset= "
+                            << rlcAmHeader.GetSegmentOffset() << " size= "
+                            << rlcAmHeader.GetLastOffset() - rlcAmHeader.GetSegmentOffset());
+                NrRlcAmHeader lastSegHdr;
+                rxonIt->second.m_byteSegments.back()->PeekHeader(lastSegHdr);
+                if (rlcAmHeader.GetSegmentOffset() == lastSegHdr.GetLastOffset() ||
+                    rlcAmHeader.GetSegmentOffset() + 32768 == lastSegHdr.GetLastOffset())
+                {
+                    // segment is next in sequence
+                    rxonIt->second.m_byteSegments.push_back(rxPduParams.p);
+                    if (rlcAmHeader.GetLastSegmentFlag() == NrRlcAmHeader::LAST_PDU_SEGMENT)
+                    {
+                        // got last segment, reassemble segments
+                        rxonIt->second.m_pduComplete = true;
+                        NS_ASSERT(rxonIt->second.m_byteSegments.size() > 1);
+                        auto itSeg = rxonIt->second.m_byteSegments.begin();
+                        itSeg++;
+                        for (; itSeg != rxonIt->second.m_byteSegments.end(); itSeg++)
+                        {
+                            NrRlcAmHeader segHdr;
+                            (*itSeg)->RemoveHeader(segHdr);
+                            rxonIt->second.m_byteSegments.front()->AddAtEnd(*itSeg);
+                        }
+                        // now delete all fragments after the first whole data field
+                        itSeg = rxonIt->second.m_byteSegments.begin();
+                        itSeg++;
+                        rxonIt->second.m_byteSegments.erase(itSeg,
+                                                            rxonIt->second.m_byteSegments.end());
+                    }
+                }
+                else
+                {
+                    // out of order segment, discard buffered entry so a later
+                    // in-order retransmission can rebuild it
+                    if (!rxonIt->second.m_pduComplete)
+                    {
+                        m_rxonBuffer.erase(rxonIt);
+                        NS_LOG_LOGIC("PDU segment received out of order, discarding");
+                    }
+                }
+            }
+        }
         else
         {
-            // - if some byte segments of the AMD PDU contained in the RLC data PDU have been
-            // received before:
-            //         - discard the duplicate byte segments.
-            // note: re-segmentation of AMD PDU is currently not supported,
-            // so we just check that the segment was not received before
-            auto it = m_rxonBuffer.find(seqNumber.GetValue());
-            if (it != m_rxonBuffer.end())
-            {
-                NS_ASSERT(!it->second.m_byteSegments.empty());
-                NS_ASSERT_MSG(it->second.m_byteSegments.size() == 1,
-                              "re-segmentation not supported");
-                NS_LOG_LOGIC("PDU segment already received, discarded");
-            }
-            else
+            if (rlcAmHeader.GetSegmentOffset() == 0)
             {
                 NS_LOG_LOGIC("Place PDU in the reception buffer ( SN = " << seqNumber << " )");
                 m_rxonBuffer[seqNumber.GetValue()].m_byteSegments.push_back(rxPduParams.p);
-                m_rxonBuffer[seqNumber.GetValue()].m_pduComplete = true;
+                if (rlcAmHeader.GetResegmentationFlag() == NrRlcAmHeader::SEGMENT)
+                {
+                    NS_LOG_INFO("RLC AM PDU segment received, offset= "
+                                << rlcAmHeader.GetSegmentOffset() << " size= "
+                                << rlcAmHeader.GetLastOffset() - rlcAmHeader.GetSegmentOffset());
+                    // received segment
+                    m_rxonBuffer[seqNumber.GetValue()].m_pduComplete = false;
+                }
+                else
+                {
+                    m_rxonBuffer[seqNumber.GetValue()].m_pduComplete = true;
+                }
             }
         }
 
@@ -1115,6 +1313,10 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
                     m_retxBuffer.at(seqNumberValue).m_pdu = nullptr;
                     m_retxBuffer.at(seqNumberValue).m_retxCount = 0;
                     m_retxBuffer.at(seqNumberValue).m_waitingSince = MilliSeconds(0);
+                    // reset segment buffer
+                    m_retxSegBuffer.at(seqNumberValue).m_pdu = nullptr;
+                    m_retxSegBuffer.at(seqNumberValue).m_retxCount = 0;
+                    m_retxSegBuffer.at(seqNumberValue).m_lastSegSent = false;
                 }
             }
 
